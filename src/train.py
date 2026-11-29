@@ -1,17 +1,20 @@
-"""Train a churn model: clean data -> compare models with cross-validation -> pick one."""
+"""Train a churn model: clean -> compare models -> choose threshold -> evaluate -> save."""
 
 from pathlib import Path
 
+import joblib
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import cross_val_score, train_test_split
+from sklearn.metrics import confusion_matrix, precision_score, recall_score, roc_auc_score
+from sklearn.model_selection import cross_val_predict, cross_val_score, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 ROOT = Path(__file__).resolve().parent.parent
 CSV_PATH = ROOT / "data" / "telco.csv"
+MODEL_PATH = ROOT / "models" / "model.joblib"
 
 NUMERIC_FEATURES = ["SeniorCitizen", "tenure", "MonthlyCharges", "TotalCharges"]
 CATEGORICAL_FEATURES = [
@@ -23,6 +26,9 @@ CATEGORICAL_FEATURES = [
 
 # Random Forest must beat Logistic Regression by at least this much CV ROC-AUC to be chosen.
 MIN_IMPROVEMENT = 0.01
+
+# Business rule: the model must catch at least 80% of customers who will churn.
+TARGET_RECALL = 0.80
 
 
 def load_data():
@@ -82,6 +88,30 @@ def choose_model(X_train, y_train):
     return "Logistic Regression", build_logistic_regression()
 
 
+def choose_threshold(pipeline, X_train, y_train):
+    """Return the highest threshold that still catches TARGET_RECALL of churners.
+
+    Uses out-of-fold predictions on the training set, so the test set stays unseen.
+    """
+    probs = cross_val_predict(pipeline, X_train, y_train, cv=5, method="predict_proba")[:, 1]
+    for threshold in [t / 100 for t in range(99, 0, -1)]:  # 0.99, 0.98, ..., 0.01
+        if recall_score(y_train, probs >= threshold) >= TARGET_RECALL:
+            return threshold
+    return 0.5
+
+
+def evaluate_on_test(pipeline, threshold, X_test, y_test):
+    """Report final scores on the held-out test set. Done once, at the very end."""
+    probs = pipeline.predict_proba(X_test)[:, 1]
+    preds = probs >= threshold
+    tn, fp, fn, tp = confusion_matrix(y_test, preds).ravel()
+    print("Test set results:")
+    print(f"  ROC-AUC:   {roc_auc_score(y_test, probs):.3f}")
+    print(f"  Precision: {precision_score(y_test, preds):.3f}  (of customers flagged, share who churned)")
+    print(f"  Recall:    {recall_score(y_test, preds):.3f}  (of customers who churned, share we flagged)")
+    print(f"  Caught {tp} of {tp + fn} churners | {fp} false alarms | {tn} correctly left alone\n")
+
+
 def main():
     X, y = load_data()
 
@@ -95,6 +125,17 @@ def main():
 
     # Compare models with cross-validation on the TRAINING set only.
     model_name, pipeline = choose_model(X_train, y_train)
+
+    threshold = choose_threshold(pipeline, X_train, y_train)
+    print(f"Decision threshold: {threshold:.2f} (highest that catches >= {TARGET_RECALL:.0%} of churners)\n")
+
+    # Train the chosen model on the full training set, then evaluate on test once.
+    pipeline.fit(X_train, y_train)
+    evaluate_on_test(pipeline, threshold, X_test, y_test)
+
+    # Save the model and threshold together so the API always uses the matching pair.
+    joblib.dump({"pipeline": pipeline, "threshold": threshold, "model_name": model_name}, MODEL_PATH)
+    print(f"Saved {model_name} model to {MODEL_PATH.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":
