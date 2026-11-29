@@ -1,0 +1,82 @@
+"""FastAPI app that serves the trained churn model."""
+
+from pathlib import Path
+from typing import Literal
+
+import joblib
+import pandas as pd
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
+
+MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "model.joblib"
+
+# Load once when the app starts, not on every request.
+saved = joblib.load(MODEL_PATH)
+pipeline = saved["pipeline"]
+threshold = saved["threshold"]
+
+YesNo = Literal["Yes", "No"]
+YesNoNoInternet = Literal["Yes", "No", "No internet service"]
+
+
+class Customer(BaseModel):
+    """One customer's features. Names match the dataset columns the model was trained on."""
+
+    gender: Literal["Male", "Female"]
+    SeniorCitizen: Literal[0, 1]
+    Partner: YesNo
+    Dependents: YesNo
+    tenure: int = Field(ge=0, description="Months as a customer")
+    PhoneService: YesNo
+    MultipleLines: Literal["Yes", "No", "No phone service"]
+    InternetService: Literal["DSL", "Fiber optic", "No"]
+    OnlineSecurity: YesNoNoInternet
+    OnlineBackup: YesNoNoInternet
+    DeviceProtection: YesNoNoInternet
+    TechSupport: YesNoNoInternet
+    StreamingTV: YesNoNoInternet
+    StreamingMovies: YesNoNoInternet
+    Contract: Literal["Month-to-month", "One year", "Two year"]
+    PaperlessBilling: YesNo
+    PaymentMethod: Literal[
+        "Electronic check", "Mailed check",
+        "Bank transfer (automatic)", "Credit card (automatic)",
+    ]
+    MonthlyCharges: float = Field(ge=0)
+    TotalCharges: float = Field(ge=0)
+
+    # Example shown in the interactive docs at /docs
+    model_config = {"json_schema_extra": {"examples": [{
+        "gender": "Female", "SeniorCitizen": 0, "Partner": "Yes", "Dependents": "No",
+        "tenure": 1, "PhoneService": "No", "MultipleLines": "No phone service",
+        "InternetService": "DSL", "OnlineSecurity": "No", "OnlineBackup": "Yes",
+        "DeviceProtection": "No", "TechSupport": "No", "StreamingTV": "No",
+        "StreamingMovies": "No", "Contract": "Month-to-month", "PaperlessBilling": "Yes",
+        "PaymentMethod": "Electronic check", "MonthlyCharges": 29.85, "TotalCharges": 29.85,
+    }]}}
+
+
+class Prediction(BaseModel):
+    churn_probability: float
+    churn_prediction: YesNo
+    threshold: float
+
+
+app = FastAPI(title="Churn Prediction API")
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/predict", response_model=Prediction)
+def predict(customer: Customer):
+    # The pipeline expects a DataFrame with the same columns it was trained on.
+    row = pd.DataFrame([customer.model_dump()])
+    probability = float(pipeline.predict_proba(row)[0, 1])
+    return Prediction(
+        churn_probability=round(probability, 4),
+        churn_prediction="Yes" if probability >= threshold else "No",
+        threshold=threshold,
+    )
