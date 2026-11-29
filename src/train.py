@@ -1,9 +1,10 @@
-"""Train a churn model: clean data -> build pipeline -> evaluate with cross-validation."""
+"""Train a churn model: clean data -> compare models with cross-validation -> pick one."""
 
 from pathlib import Path
 
 import pandas as pd
 from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import cross_val_score, train_test_split
 from sklearn.pipeline import Pipeline
@@ -19,6 +20,9 @@ CATEGORICAL_FEATURES = [
     "TechSupport", "StreamingTV", "StreamingMovies", "Contract",
     "PaperlessBilling", "PaymentMethod",
 ]
+
+# Random Forest must beat Logistic Regression by at least this much CV ROC-AUC to be chosen.
+MIN_IMPROVEMENT = 0.01
 
 
 def load_data():
@@ -50,6 +54,34 @@ def build_logistic_regression():
     ])
 
 
+def build_random_forest():
+    return Pipeline([
+        ("preprocess", build_preprocessor()),
+        # min_samples_leaf=5 stops trees from memorising single customers (overfitting).
+        ("model", RandomForestClassifier(n_estimators=200, min_samples_leaf=5, random_state=42)),
+    ])
+
+
+def cv_roc_auc(pipeline, X_train, y_train):
+    """Mean 5-fold cross-validated ROC-AUC on the training set."""
+    scores = cross_val_score(pipeline, X_train, y_train, cv=5, scoring="roc_auc")
+    return scores.mean(), scores.std()
+
+
+def choose_model(X_train, y_train):
+    """Pick Logistic Regression unless Random Forest is clearly better."""
+    lr_mean, lr_std = cv_roc_auc(build_logistic_regression(), X_train, y_train)
+    rf_mean, rf_std = cv_roc_auc(build_random_forest(), X_train, y_train)
+    print(f"Logistic Regression CV ROC-AUC: {lr_mean:.3f} (+/- {lr_std:.3f})")
+    print(f"Random Forest       CV ROC-AUC: {rf_mean:.3f} (+/- {rf_std:.3f})")
+
+    if rf_mean - lr_mean > MIN_IMPROVEMENT:
+        print("-> Choosing Random Forest (clearly better)\n")
+        return "Random Forest", build_random_forest()
+    print("-> Choosing Logistic Regression (simpler, and Random Forest isn't clearly better)\n")
+    return "Logistic Regression", build_logistic_regression()
+
+
 def main():
     X, y = load_data()
 
@@ -61,10 +93,8 @@ def main():
     print(f"Train: {len(X_train)} rows | Test: {len(X_test)} rows")
     print(f"Churn rate - train: {y_train.mean():.3f} | test: {y_test.mean():.3f}\n")
 
-    # 5-fold cross-validation on the TRAINING set only.
-    scores = cross_val_score(build_logistic_regression(), X_train, y_train, cv=5, scoring="roc_auc")
-    print(f"Logistic Regression CV ROC-AUC: {scores.mean():.3f} (+/- {scores.std():.3f})")
-    print("Per-fold:", [round(float(s), 3) for s in scores])
+    # Compare models with cross-validation on the TRAINING set only.
+    model_name, pipeline = choose_model(X_train, y_train)
 
 
 if __name__ == "__main__":
